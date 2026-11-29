@@ -5,7 +5,7 @@ from qtpy.QtCore import QEvent, QMimeData, QPoint, Signal, Qt, QRectF
 from qtpy.QtGui import QDrag, QFontMetrics, QColor, QPixmap, QPainter, QContextMenuEvent, QMouseEvent
 
 
-from ballontranslator.utils.fontformat import FontFormat
+from ballontranslator.utils.fontformat import FontFormat, manga_default_fontformat
 from ballontranslator.utils.text_effects import (
     effect_paint_fallback_color,
     without_project_raster_effects,
@@ -560,10 +560,36 @@ class TextStylePresetPanel(PanelArea):
         if save_styles:
             save_text_styles()
 
+    def add_manga_style_preset(self) -> TextStyleLabel:
+        """Create and save a readable manga-style preset in the preset bar."""
+        existing = {
+            text_styles[i]._style_name for i in range(len(text_styles))
+        }
+        base_name = self.tr('Manga')
+        preset_name = base_name
+        suffix = 2
+        while preset_name in existing:
+            preset_name = f'{base_name} {suffix}'
+            suffix += 1
+        fontfmt = manga_default_fontformat(style_name=preset_name)
+        label = TextStyleLabel(
+            preset_name,
+            fontfmt=fontfmt,
+            active_stylename_edited=self.active_stylename_edited,
+        )
+        self._connect_style_label(label)
+        self.flayout.insertWidget(self.count(), label)
+        text_styles.append(label.fontfmt)
+        save_text_styles()
+        self.updateNewBtnVisibility()
+        self.resizeToContent()
+        return label
+
     def contextMenuEvent(self, e: QContextMenuEvent):
         menu = QMenu()
 
         new_act = menu.addAction(self.tr('New Text Style'))
+        manga_act = menu.addAction(self.tr('Add Manga Style Preset'))
         removeall_act = menu.addAction(self.tr('Remove all'))
         menu.addSeparator()
         import_act = menu.addAction(self.tr('Import Text Styles'))
@@ -573,6 +599,9 @@ class TextStylePresetPanel(PanelArea):
 
         if rst == new_act:
             self.on_newbtn_clicked()
+        elif rst == manga_act:
+            label = self.add_manga_style_preset()
+            label.on_applybtn_clicked()
         elif rst == removeall_act:
             self.on_clearbtn_clicked()
         elif rst == import_act:

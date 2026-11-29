@@ -1,7 +1,7 @@
 import json
 import os.path as osp
 import os, re, traceback, sys
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 from pathlib import Path
 import subprocess
 from functools import partial
@@ -9,7 +9,7 @@ import time
 
 from tqdm import tqdm
 from qtpy.QtWidgets import QAction, QFileDialog, QMenu, QHBoxLayout, QVBoxLayout, QApplication, QStackedWidget, QSplitter, QListWidget, QShortcut, QListWidgetItem, QMessageBox, QTextEdit, QPlainTextEdit, QDialog, QWidget, QColorDialog
-from qtpy.QtCore import Qt, QPoint, QSize, QEvent, Signal, QTimer
+from qtpy.QtCore import Qt, QPoint, QPointF, QSize, QEvent, Signal, QTimer
 from qtpy.QtGui import QContextMenuEvent, QTextCursor, QGuiApplication, QIcon, QCloseEvent, QKeySequence, QPainter, QClipboard, QColor
 
 from ballontranslator.utils.logger import logger as LOGGER
@@ -1034,6 +1034,12 @@ class MainWindow(mainwindow_cls):
         self.titleBar.font_exclusion_trigger.connect(
             self.configPanel.show_font_exclusion_dialog
         )
+        self.titleBar.auto_align_trigger.connect(self.on_open_auto_align_dialog)
+        self.titleBar.origin_pointer_trigger.connect(self.set_origin_pointers_enabled)
+        self.set_origin_pointer_color(pcfg.auto_align.origin_pointer_color)
+        self.set_origin_pointer_auto_color(pcfg.auto_align.origin_pointer_auto_color)
+        self.set_origin_pointer_width(pcfg.auto_align.origin_pointer_width)
+        self.set_origin_pointers_enabled(pcfg.auto_align.show_origin_pointers)
 
         shortcutA = QShortcut(QKeySequence("A"), self)
         shortcutA.activated.connect(self.shortcutBefore)
@@ -1302,6 +1308,295 @@ class MainWindow(mainwindow_cls):
             self.merge_dialog.activateWindow()
         else:
             self.merge_dialog.show()
+
+    def on_open_auto_align_dialog(self) -> None:
+        """Open the Auto-Align TextBoxes tool dialog."""
+        if not hasattr(self, 'auto_align_dialog') or self.auto_align_dialog is None:
+            from .auto_align_dialog import AutoAlignDialog
+
+            self.auto_align_dialog = AutoAlignDialog(self)
+            self.auto_align_dialog.apply_current_requested.connect(
+                self.apply_auto_align_current_page
+            )
+            self.auto_align_dialog.apply_all_requested.connect(
+                self.apply_auto_align_all_pages
+            )
+            self.auto_align_dialog.restore_inside_requested.connect(
+                self.restore_auto_align_current_page
+            )
+            self.auto_align_dialog.origin_pointers_toggled.connect(
+                self.set_origin_pointers_enabled
+            )
+            self.auto_align_dialog.origin_pointer_color_changed.connect(
+                self.set_origin_pointer_color
+            )
+            self.auto_align_dialog.origin_pointer_auto_color_toggled.connect(
+                self.set_origin_pointer_auto_color
+            )
+            self.auto_align_dialog.origin_pointer_width_changed.connect(
+                self.set_origin_pointer_width
+            )
+
+        self.auto_align_dialog.load_from_config(pcfg.auto_align)
+        if self.auto_align_dialog.isVisible():
+            self.auto_align_dialog.raise_()
+            self.auto_align_dialog.activateWindow()
+        else:
+            self.auto_align_dialog.show()
+
+    def set_origin_pointers_enabled(self, enabled: bool) -> None:
+        """Toggle flexible origin pointer callouts on the canvas and sync UI."""
+        enabled = bool(enabled)
+        pcfg.auto_align.show_origin_pointers = enabled
+        if self.titleBar.origin_pointer_action.isChecked() != enabled:
+            self.titleBar.origin_pointer_action.setChecked(enabled)
+        dialog = getattr(self, 'auto_align_dialog', None)
+        if dialog is not None and dialog.show_pointers_check.isChecked() != enabled:
+            dialog.show_pointers_check.setChecked(enabled)
+        self.canvas.set_origin_pointers_visible(enabled)
+
+    def set_origin_pointer_color(self, rgb: Sequence[int]) -> None:
+        """Update the origin pointer color on config and canvas."""
+        if len(rgb) < 3:
+            return
+        color = [int(rgb[0]), int(rgb[1]), int(rgb[2])]
+        pcfg.auto_align.origin_pointer_color = color
+        self.canvas.set_origin_pointer_color(color)
+
+    def set_origin_pointer_auto_color(self, enabled: bool) -> None:
+        """Toggle unique automatic colors for origin pointers on config and canvas."""
+        enabled = bool(enabled)
+        pcfg.auto_align.origin_pointer_auto_color = enabled
+        dialog = getattr(self, 'auto_align_dialog', None)
+        if dialog is not None and dialog.auto_pointer_color_check.isChecked() != enabled:
+            dialog.auto_pointer_color_check.setChecked(enabled)
+        self.canvas.set_origin_pointer_auto_color(enabled)
+
+    def set_origin_pointer_width(self, width: float) -> None:
+        """Update the origin pointer thickness on config and canvas."""
+        clamped = max(0.5, min(12.0, float(width)))
+        pcfg.auto_align.origin_pointer_width = clamped
+        self.canvas.set_origin_pointer_width(clamped)
+
+    def _apply_auto_align_to_active_page(self) -> int:
+        """De-overlap and optionally reflow textboxes on the currently loaded page.
+
+        When ``pcfg.auto_align.reflow`` is True, uses ``ReflowAlignCommand``
+        (widen narrow boxes + shrink fonts + move) instead of position-only
+        ``MoveBlkItemsCommand``.
+
+        Returns the number of textboxes changed.
+        """
+        from ballontranslator.utils.textblock_align import resolve_project_page_size
+
+        if (
+            not self.imgtrans_proj
+            or self.imgtrans_proj.is_empty
+            or self.imgtrans_proj.current_img is None
+        ):
+            return 0
+
+        self.st_manager.updateTextBlkList()
+        items = self.st_manager.textblk_item_list
+        if not items:
+            return 0
+
+        page_size = resolve_project_page_size(
+            self.imgtrans_proj, self.imgtrans_proj.current_img
+        )
+
+        if pcfg.auto_align.reflow:
+            from .text_engine.editing.reflow_align import ReflowAlignCommand
+
+            editors = [self.st_manager.pairwidget_list[it.idx].e_trans for it in items]
+            cmd = ReflowAlignCommand(items, editors, pcfg.auto_align, page_size)
+            if cmd.isObsolete():
+                return 0
+            self.canvas.push_undo_command(cmd)
+            changed = set(cmd.widened) | set(cmd.shrunk)
+            for i, (before, after) in enumerate(zip(cmd.before_rects, cmd.after_rects)):
+                if before != after:
+                    changed.add(i)
+            if pcfg.auto_align.apply_autolayout and self.st_manager.auto_textlayout_flag:
+                from .text_engine.editing.commands import AutoLayoutCommand
+                layout_editors = [self.st_manager.pairwidget_list[it.idx].e_trans for it in items]
+                layout_cmd = AutoLayoutCommand(items, layout_editors, self.st_manager._auto_layout_textblk)
+                self.canvas.push_undo_command(layout_cmd)
+            if pcfg.auto_align.place_outside and changed:
+                if not pcfg.auto_align.show_origin_pointers:
+                    self.set_origin_pointers_enabled(True)
+            self.canvas.update_scene_rect()
+            return len(changed)
+
+        # Position-only path (reflow disabled).
+        from ballontranslator.utils.textblock_align import compute_auto_align_deltas
+        from .text_engine.editing.commands import MoveBlkItemsCommand
+
+        blocks = self.imgtrans_proj.current_block_list()
+        if not blocks:
+            return 0
+        deltas = compute_auto_align_deltas(blocks, pcfg.auto_align, page_size=page_size)
+        if not deltas:
+            return 0
+
+        moved_items = []
+        before_positions = []
+        after_positions = []
+        for idx, (dx, dy) in deltas.items():
+            if idx >= len(items):
+                continue
+            item = items[idx]
+            before_pos = item.logical_position()
+            moved_items.append(item)
+            before_positions.append(before_pos)
+            after_positions.append(before_pos + QPointF(dx, dy))
+
+        if moved_items:
+            self.canvas.push_undo_command(
+                MoveBlkItemsCommand(moved_items, before_positions, after_positions)
+            )
+            if pcfg.auto_align.apply_autolayout and self.st_manager.auto_textlayout_flag:
+                from .text_engine.editing.commands import AutoLayoutCommand
+                layout_editors = [self.st_manager.pairwidget_list[it.idx].e_trans for it in moved_items]
+                layout_cmd = AutoLayoutCommand(moved_items, layout_editors, self.st_manager._auto_layout_textblk)
+                self.canvas.push_undo_command(layout_cmd)
+            if pcfg.auto_align.place_outside and not pcfg.auto_align.show_origin_pointers:
+                self.set_origin_pointers_enabled(True)
+            self.canvas.update_scene_rect()
+        return len(moved_items)
+
+    def restore_auto_align_current_page(self) -> int:
+        """Restore outside/moved textboxes on the current page back to their origin points."""
+        from ballontranslator.utils.textblock_align import (
+            compute_restore_inside_deltas,
+            resolve_project_page_size,
+        )
+        from .text_engine.editing.commands import MoveBlkItemsCommand
+
+        if (
+            not self.imgtrans_proj
+            or self.imgtrans_proj.is_empty
+            or self.imgtrans_proj.current_img is None
+        ):
+            return 0
+
+        self.st_manager.updateTextBlkList()
+        items = self.st_manager.textblk_item_list
+        blocks = self.imgtrans_proj.current_block_list()
+        if not items or not blocks:
+            return 0
+
+        page_size = resolve_project_page_size(
+            self.imgtrans_proj, self.imgtrans_proj.current_img
+        )
+        deltas = compute_restore_inside_deltas(
+            blocks,
+            page_size=page_size,
+            page_margin=pcfg.auto_align.page_margin,
+        )
+        if not deltas:
+            return 0
+
+        moved_items = []
+        before_positions = []
+        after_positions = []
+        for idx, (dx, dy) in deltas.items():
+            if idx >= len(items):
+                continue
+            item = items[idx]
+            before_pos = item.logical_position()
+            moved_items.append(item)
+            before_positions.append(before_pos)
+            after_positions.append(before_pos + QPointF(dx, dy))
+
+        if moved_items:
+            self.canvas.push_undo_command(
+                MoveBlkItemsCommand(moved_items, before_positions, after_positions)
+            )
+            self.canvas.update_scene_rect()
+        return len(moved_items)
+
+    def apply_auto_align_current_page(self) -> int:
+        """Auto-align and de-overlap textboxes on the current page."""
+        if (
+            not self.imgtrans_proj
+            or self.imgtrans_proj.is_empty
+            or self.imgtrans_proj.current_img is None
+        ):
+            QMessageBox.information(
+                self,
+                self.tr("Auto-Align TextBoxes"),
+                self.tr("No project is currently loaded."),
+            )
+            return 0
+
+        moved = self._apply_auto_align_to_active_page()
+        if moved > 0:
+            QMessageBox.information(
+                self,
+                self.tr("Auto-Align TextBoxes"),
+                self.tr("Aligned {count} textbox(es) on the current page.").format(
+                    count=moved
+                ),
+            )
+        else:
+            QMessageBox.information(
+                self,
+                self.tr("Auto-Align TextBoxes"),
+                self.tr("No overlapping or misaligned textboxes found on this page."),
+            )
+        return moved
+
+    def apply_auto_align_all_pages(self) -> Tuple[int, int]:
+        """Batch auto-align and de-overlap textboxes across all project pages."""
+        from ballontranslator.utils.textblock_align import apply_auto_align_to_project
+
+        if not self.imgtrans_proj or self.imgtrans_proj.is_empty:
+            QMessageBox.information(
+                self,
+                self.tr("Auto-Align TextBoxes"),
+                self.tr("No project is currently loaded."),
+            )
+            return 0, 0
+
+        self.st_manager.updateTextBlkList()
+        current_img = self.imgtrans_proj.current_img
+        changed_pages = 0
+        changed_blocks = 0
+
+        if current_img is not None:
+            moved_current = self._apply_auto_align_to_active_page()
+            if moved_current > 0:
+                changed_pages += 1
+                changed_blocks += moved_current
+
+        other_pages = [p for p in self.imgtrans_proj.pages if p != current_img]
+        if other_pages:
+            other_pages_changed, other_blocks_changed = apply_auto_align_to_project(
+                self.imgtrans_proj,
+                pcfg.auto_align,
+                page_names=other_pages,
+            )
+            changed_pages += other_pages_changed
+            changed_blocks += other_blocks_changed
+            if other_blocks_changed > 0:
+                self.canvas.setProjSaveState(True)
+
+        if changed_blocks > 0:
+            QMessageBox.information(
+                self,
+                self.tr("Auto-Align TextBoxes"),
+                self.tr(
+                    "Aligned {blocks} textbox(es) across {pages} page(s)."
+                ).format(blocks=changed_blocks, pages=changed_pages),
+            )
+        else:
+            QMessageBox.information(
+                self,
+                self.tr("Auto-Align TextBoxes"),
+                self.tr("No overlapping or misaligned textboxes found in the project."),
+            )
+        return changed_pages, changed_blocks
 
     def on_open_photoshop_bridge(self):
         """Open Photoshop Bridge & Tools dialog"""

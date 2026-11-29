@@ -1,6 +1,6 @@
 import numpy as np
 from dataclasses import replace
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 from qtpy import QT6
 from qtpy.QtWidgets import (
@@ -51,6 +51,7 @@ from .vertical_layout import VerticalTextDocumentLayout
 from .rendering.indexing import _grapheme_ranges
 from .effects.renderer import TextEffectRenderer
 from .geometry import TextItemGeometryController
+from .origin_pointer import OriginPointerItem
 from .annotations import (
     AnnotationProperty,
     LIGATURE_COMMON,
@@ -188,8 +189,9 @@ class TextBlkItem(QGraphicsTextItem):
     propagate_user_edited = Signal(int, int, str, bool)
     visual_geometry_changed = Signal()
     inline_format_changed = Signal()
+    origin_point_changed = Signal(object, object)  # (old: Optional[List], new: Optional[List])
 
-    def __init__(self, blk: TextBlock = None, idx: int = 0, set_format=True, show_rect=False, *args, **kwargs):
+    def __init__(self, blk: TextBlock = None, idx: int = 0, set_format=True, show_rect=False, render_effects: bool = True, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.geometry_controller = TextItemGeometryController(self)
         self.effect_renderer = TextEffectRenderer(self)
@@ -205,6 +207,8 @@ class TextBlkItem(QGraphicsTextItem):
         self._order_badge_visible = False
         self._order_number_override: Optional[int] = None
         self._order_badge_item: Optional[_OrderBadgeItem] = None
+        self._origin_pointer_visible = False
+        self._origin_pointer_item: Optional[OriginPointerItem] = None
         self.old_ffmt_values = None
         
         self.idx = idx
@@ -212,7 +216,7 @@ class TextBlkItem(QGraphicsTextItem):
         self.stroke_qcolor = QColor(0, 0, 0)
         self._old_pos = QPointF()
         self._old_rect = QRectF()
-        self.repaint_on_changed = True
+        self.repaint_on_changed = bool(render_effects)
 
         self.is_formatting = False
         self.old_undo_steps = 0
@@ -234,7 +238,8 @@ class TextBlkItem(QGraphicsTextItem):
             self.initTextBlock(blk, set_format=set_format)
         finally:
             self.repainting = False
-        self.repaint_background()
+        if render_effects:
+            self.repaint_background()
         self.setBoundingRegionGranularity(0)
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -244,6 +249,15 @@ class TextBlkItem(QGraphicsTextItem):
         self._order_badge_item = _OrderBadgeItem(self)
         self.visual_geometry_changed.connect(self._sync_order_badge)
         self._sync_order_badge()
+        self._origin_pointer_item = OriginPointerItem(self)
+        self._origin_pointer_item.origin_drag_finished.connect(
+            self._on_origin_drag_finished
+        )
+        self._origin_pointer_item.origin_reset_requested.connect(
+            self._on_origin_reset_requested
+        )
+        self.visual_geometry_changed.connect(self._sync_origin_pointer)
+        self._sync_origin_pointer()
 
     def inputMethodEvent(self, e: QInputMethodEvent) -> None:
         if self._resetting_ime:
@@ -615,10 +629,17 @@ class TextBlkItem(QGraphicsTextItem):
         elif (
             change
             == QGraphicsItem.GraphicsItemChange.ItemScenePositionHasChanged
-            and self._order_badge_item is not None
-            and self._order_badge_item.parentItem() is not self
         ):
-            self._sync_order_badge()
+            if (
+                self._order_badge_item is not None
+                and self._order_badge_item.parentItem() is not self
+            ):
+                self._sync_order_badge()
+            if (
+                self._origin_pointer_item is not None
+                and self._origin_pointer_item.parentItem() is not self
+            ):
+                self._sync_origin_pointer()
         return result
 
     def refresh_cache_policy(
@@ -876,7 +897,12 @@ class TextBlkItem(QGraphicsTextItem):
             self.blk.angle = angle
             self._sync_block_xyxy()
 
-    def setVertical(self, vertical: bool) -> None:
+    def setVertical(
+        self,
+        vertical: bool,
+        *,
+        update_letter_spacing: bool = True,
+    ) -> None:
 
         is_editing = self.isEditing()
         preserve_selection_direction = not self._text_transform_is_neutral()
@@ -926,11 +952,12 @@ class TextBlkItem(QGraphicsTextItem):
                 # pure transition overhead.
                 self.layout.relayout_on_changed = False
             try:
-                set_document_letter_spacing_writing_mode(
-                    doc,
-                    vertical=vertical,
-                    fallback=self.fontformat.letter_spacing,
-                )
+                if update_letter_spacing:
+                    set_document_letter_spacing_writing_mode(
+                        doc,
+                        vertical=vertical,
+                        fallback=self.fontformat.letter_spacing,
+                    )
             finally:
                 self.block_change_signal = block_change_signal
                 self.repainting = was_repainting
@@ -1232,6 +1259,80 @@ class TextBlkItem(QGraphicsTextItem):
     def refresh_order_badge(self) -> None:
         """Refresh the badge after the item's persistent index changes."""
         self._sync_order_badge()
+
+    def set_origin_pointer_visible(self, visible: bool) -> None:
+        visible = bool(visible)
+        if self._origin_pointer_visible == visible:
+            return
+        self._origin_pointer_visible = visible
+        self._sync_origin_pointer()
+
+    def set_origin_pointer_color(self, rgb: Sequence[int]) -> None:
+        if self._origin_pointer_item is not None:
+            self._origin_pointer_item.set_color(rgb)
+
+    def set_origin_pointer_width(self, width: float) -> None:
+        if self._origin_pointer_item is not None:
+            self._origin_pointer_item.set_line_width(width)
+
+    def set_origin_pointer_layer(self, layer: Optional[QGraphicsItem]) -> None:
+        """Place the origin pointer on a shared canvas layer, or rejoin this item."""
+        pointer = self._origin_pointer_item
+        if pointer is None:
+            return
+        parent = self if layer is None else layer
+        if pointer.parentItem() is parent:
+            if layer is not None:
+                self._sync_origin_pointer()
+            return
+        pointer.hide()
+        pointer.setParentItem(parent)
+        keep_scene_pos = (
+            layer is not None
+            or (
+                self._order_badge_item is not None
+                and self._order_badge_item.parentItem() is not self
+            )
+        )
+        self.setFlag(
+            QGraphicsItem.GraphicsItemFlag.ItemSendsScenePositionChanges,
+            keep_scene_pos,
+        )
+        if layer is not None:
+            self._sync_origin_pointer()
+
+    def _sync_origin_pointer(self) -> None:
+        pointer = self._origin_pointer_item
+        if pointer is None:
+            return
+        attached = pointer.parentItem() is not self
+        origin = self.blk.origin_point
+        if origin is None and self._origin_pointer_visible and attached:
+            origin = self.blk.detected_origin_point()
+        pointer.sync(
+            self.absBoundingRect(qrect=True),
+            origin,
+            self._origin_pointer_visible and attached,
+        )
+
+    def _on_origin_drag_finished(self, x: float, y: float) -> None:
+        """Commit a manually dragged origin position to blk and emit for undo."""
+        old = (
+            list(self.blk.origin_point) if self.blk.origin_point is not None else None
+        )
+        new = [x, y]
+        self.blk.origin_point = new
+        self._sync_origin_pointer()
+        self.origin_point_changed.emit(old, new)
+
+    def _on_origin_reset_requested(self) -> None:
+        """Reset origin_point to None (auto-detected) and emit for undo."""
+        old = (
+            list(self.blk.origin_point) if self.blk.origin_point is not None else None
+        )
+        self.blk.origin_point = None
+        self._sync_origin_pointer()
+        self.origin_point_changed.emit(old, None)
 
     def _sync_order_badge(self) -> None:
         badge = self._order_badge_item

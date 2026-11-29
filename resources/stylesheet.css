@@ -1024,6 +1024,71 @@ QPushButton#FontExcludePrimaryButton:pressed {
     background-color: #187fc3;
 }
 
+QDialog#AutoAlignDialog {
+    background-color: transparent;
+}
+
+QFrame#AutoAlignSurface {
+    color: @qwidgetForegroundColor;
+    background-color: @qwidgetBackgroundColor;
+    border: 1px solid @borderColor;
+    border-radius: 12px;
+}
+
+QWidget#AutoAlignTitleBar,
+QLabel#AutoAlignTitle,
+QLabel#AutoAlignDescription {
+    background-color: transparent;
+}
+
+QLabel#AutoAlignTitle {
+    font-size: 18px;
+    font-weight: 600;
+}
+
+QLabel#AutoAlignDescription {
+    font-size: 12px;
+}
+
+QFrame#AutoAlignDivider {
+    color: @borderColor;
+    background-color: @borderColor;
+    max-height: 1px;
+}
+
+QPushButton#AutoAlignPrimaryButton,
+QPushButton#AutoAlignSecondaryButton {
+    min-height: 28px;
+    max-height: 28px;
+    padding: 0px 12px;
+    border-radius: 6px;
+    font-size: 12px;
+}
+
+QPushButton#AutoAlignSecondaryButton {
+    color: @qwidgetForegroundColor;
+    background-color: @qwidgetBackgroundColor;
+    border: 1px solid @borderColor;
+}
+
+QPushButton#AutoAlignSecondaryButton:hover {
+    border-color: rgb(30, 147, 229);
+}
+
+QPushButton#AutoAlignPrimaryButton {
+    color: white;
+    background-color: rgb(30, 147, 229);
+    border: 1px solid rgb(30, 147, 229);
+}
+
+QPushButton#AutoAlignPrimaryButton:hover {
+    background-color: #4ba7ee;
+}
+
+QPushButton#AutoAlignPrimaryButton:pressed {
+    background-color: #187fc3;
+}
+
 QDialog#RunPipelineDialog {
     background-color: transparent;
 }

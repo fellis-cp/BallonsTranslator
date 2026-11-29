@@ -10,7 +10,7 @@ import math
 from numbers import Real
 import re
 import copy
-from typing import ClassVar, Iterator, Mapping, Sequence, Set, Tuple
+from typing import ClassVar, Iterator, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -1012,3 +1012,79 @@ class FontFormat(Config):
     
     def stroke_color(self):
         return [int(round(x)) for x in self.srgb]
+
+
+MANGA_FONT_CANDIDATES: Tuple[str, ...] = (
+    'Anime Ace',
+    'Anime Ace 2.0 BB',
+    'Anime Ace 3',
+    'CC Wild Words',
+    'CC Wild Words Roman',
+    'Wild Words',
+    'Komika Axis',
+    'Komika Text',
+    'Comic Neue',
+    'Comic Sans MS',
+    'Comfortaa',
+    'Noto Sans',
+    'Liberation Sans',
+    'DejaVu Sans',
+)
+
+
+def resolve_manga_font_family(
+    available_families: Optional[Sequence[str]] = None,
+) -> str:
+    """Return the best available comic/manga-style or clean sans font family.
+
+    >>> resolve_manga_font_family(['Arial', 'Anime Ace 2.0 BB'])
+    'Anime Ace 2.0 BB'
+    """
+    families: Optional[Sequence[str]] = available_families
+    if families is None:
+        try:
+            from qtpy.QtWidgets import QApplication
+            if QApplication.instance() is not None:
+                from qtpy.QtGui import QFontDatabase
+                families = QFontDatabase().families()
+        except Exception:
+            families = None
+    if families:
+        lookup = {str(name).casefold(): str(name) for name in families}
+        for candidate in MANGA_FONT_CANDIDATES:
+            matched = lookup.get(candidate.casefold())
+            if matched:
+                return matched
+    return shared.DEFAULT_FONT_FAMILY
+
+
+def manga_default_fontformat(
+    font_family: Optional[str] = None,
+    style_name: str = 'Manga',
+    available_families: Optional[Sequence[str]] = None,
+) -> FontFormat:
+    """Create a readable manga-style default ``FontFormat``.
+
+    Uses centered alignment, medium weight, compact line/letter spacing,
+    and a crisp white outline stroke so text stays legible both inside
+    speech bubbles and outside the image on dark margins.
+
+    >>> fmt = manga_default_fontformat(font_family='Anime Ace')
+    >>> fmt.alignment == TextAlignment.Center and fmt.stroke_width > 0
+    True
+    """
+    family = font_family or resolve_manga_font_family(available_families)
+    return FontFormat(
+        font_family=family,
+        font_size=22.0,
+        stroke_width=1.6,
+        frgb=[18, 18, 18],
+        srgb=[255, 255, 255],
+        alignment=TextAlignment.Center,
+        vertical_alignment=VerticalAlignment.Center,
+        vertical=False,
+        font_weight=FontWeight.Medium,
+        line_spacing=1.12,
+        letter_spacing=1.02,
+        _style_name=style_name,
+    )

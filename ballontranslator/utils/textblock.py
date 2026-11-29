@@ -127,6 +127,7 @@ class TextBlock:
     label: str = None # ysg yolo label
     bubble_shape: Optional[BubbleShape] = None
     bubble_layout: bool = False
+    origin_point: Optional[List[float]] = None
 
     region_mask: np.ndarray = None
     region_inpaint_dict: Dict = None
@@ -140,6 +141,35 @@ class TextBlock:
 
     deprecated_attributes: dict = field(default_factory = lambda: dict())
     text_layout_version: int = 0
+
+    def ensure_origin_point(self, rect: Optional[List[float]] = None) -> Optional[List[float]]:
+        """Record the center of the block's initial rect if not already set."""
+        if self.origin_point is not None:
+            return self.origin_point
+        source = rect if rect is not None else (
+            self._bounding_rect if self._bounding_rect is not None else self.bounding_rect()
+        )
+        if source is None or len(source) < 4:
+            return None
+        w, h = float(source[2]), float(source[3])
+        if w <= 0 or h <= 0:
+            return None
+        self.origin_point = [float(source[0]) + w * 0.5, float(source[1]) + h * 0.5]
+        return self.origin_point
+
+    def detected_origin_point(self) -> Optional[List[float]]:
+        """Return the center of the original detected `lines` polygon if available."""
+        if not self.lines:
+            return None
+        try:
+            min_bbox = self.min_rect(rotate_back=False)[0]
+            cx = (float(min_bbox[0][0]) + float(min_bbox[2][0])) * 0.5
+            cy = (float(min_bbox[0][1]) + float(min_bbox[2][1])) * 0.5
+            if math.isfinite(cx) and math.isfinite(cy):
+                return [cx, cy]
+        except Exception:
+            return None
+        return None
 
     @property
     def vertical(self):
@@ -293,6 +323,20 @@ class TextBlock:
         if self.bubble_layout and self.bubble_shape is None:
             LOGGER.warning('Ignoring bubble layout without a valid bubble shape')
             self.bubble_layout = False
+        if self.origin_point is not None:
+            valid_origin = False
+            if isinstance(self.origin_point, (list, tuple)) and len(self.origin_point) == 2:
+                try:
+                    ox = float(self.origin_point[0])
+                    oy = float(self.origin_point[1])
+                    if math.isfinite(ox) and math.isfinite(oy):
+                        self.origin_point = [ox, oy]
+                        valid_origin = True
+                except (TypeError, ValueError):
+                    pass
+            if not valid_origin:
+                LOGGER.warning('Ignoring invalid origin_point %r', self.origin_point)
+                self.origin_point = None
         if self.xyxy is not None:
             self.xyxy = [int(num) for num in self.xyxy]
         if self.distance is not None:

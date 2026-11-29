@@ -397,6 +397,85 @@ class AutoTateChuYokoConfig(Config):
 
 
 @nested_dataclass
+class AutoAlignConfig(Config):
+    """Settings for automatic textbox de-overlapping, alignment, and reflow.
+
+    Reflow mode (``reflow`` = True) also widens narrow boxes to a readable
+    aspect ratio and shrinks the font size on stubborn overlappers that cannot
+    be separated by movement alone.  It uses Qt ``TextBlkItem`` layout when a
+    ``QApplication`` is active (both current page and batch mode) and falls back
+    to position-only de-overlapping in headless environments without Qt.
+    """
+
+    min_gap: int = 8
+    page_margin: int = 4
+    align_axes: bool = True
+    align_tolerance: int = 24
+    max_iterations: int = 50
+    # Reflow settings
+    reflow: bool = True
+    min_readable_font_px: int = 10
+    min_box_width: int = 80
+    max_box_width_ratio: float = 0.9
+    target_aspect_ratio: float = 0.6
+    # Auto layout after align
+    apply_autolayout: bool = False
+    # Outside-image margin placement
+    place_outside: bool = False
+    outside_top_bottom_only: bool = True
+    outside_margin: int = 36
+    outside_box_width: int = 320
+    # Visual origin pointer
+    show_origin_pointers: bool = False
+    origin_pointer_color: List[int] = field(default_factory=lambda: [30, 147, 229])
+    origin_pointer_auto_color: bool = False
+    origin_pointer_width: float = 2.2
+
+    def __post_init__(self) -> None:
+        int_bounds = {
+            'min_gap': (0, 200),
+            'page_margin': (0, 200),
+            'align_tolerance': (0, 200),
+            'max_iterations': (1, 200),
+            'min_readable_font_px': (6, 72),
+            'min_box_width': (20, 1000),
+            'outside_margin': (0, 500),
+            'outside_box_width': (60, 1000),
+        }
+        float_bounds = {
+            'max_box_width_ratio': (0.1, 1.0),
+            'target_aspect_ratio': (0.1, 5.0),
+            'origin_pointer_width': (0.5, 12.0),
+        }
+        for setting in fields(self):
+            if setting.name == 'origin_pointer_color':
+                val = self.origin_pointer_color
+                if (
+                    isinstance(val, (list, tuple))
+                    and len(val) == 3
+                    and all(type(c) is int and 0 <= c <= 255 for c in val)
+                ):
+                    self.origin_pointer_color = [int(val[0]), int(val[1]), int(val[2])]
+                else:
+                    LOGGER.warning('Discard invalid auto_align.origin_pointer_color config.')
+                    self.origin_pointer_color = [30, 147, 229]
+                continue
+            value = getattr(self, setting.name)
+            valid = type(value) is setting.type
+            if setting.name in int_bounds:
+                lo, hi = int_bounds[setting.name]
+                valid = valid and lo <= value <= hi
+            elif setting.name in float_bounds:
+                lo, hi = float_bounds[setting.name]
+                valid = valid and lo <= value <= hi
+            if not valid:
+                LOGGER.warning(
+                    f'Discard invalid auto_align.{setting.name} config.'
+                )
+                setattr(self, setting.name, setting.default)
+
+
+@nested_dataclass
 class ProgramConfig(Config):
 
     module: ModuleConfig = field(default_factory=lambda: ModuleConfig())
@@ -404,6 +483,7 @@ class ProgramConfig(Config):
     mirrors: NetworkMirrorsConfig = field(default_factory=lambda: NetworkMirrorsConfig())
     drawpanel: DrawPanelConfig = field(default_factory=lambda: DrawPanelConfig())
     auto_tate_chu_yoko: AutoTateChuYokoConfig = field(default_factory=AutoTateChuYokoConfig)
+    auto_align: AutoAlignConfig = field(default_factory=AutoAlignConfig)
     font_backend: Dict[str, str] = field(default_factory=lambda: {
         'windows': 'default', 'macos': 'default',
     })

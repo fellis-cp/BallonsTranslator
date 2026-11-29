@@ -990,6 +990,39 @@ class BubbleLayoutTests(unittest.TestCase):
             self.assertTrue(ink.any())
             self.assertFalse(np.any(ink & (allowed == 0)))
 
+    def test_auto_layout_switches_vertical_to_horizontal_and_undoes(self) -> None:
+        from ballontranslator.ui.text_engine.horizontal_layout import HorizontalTextDocumentLayout
+        from ballontranslator.ui.text_engine.vertical_layout import VerticalTextDocumentLayout
+
+        item = self.item('This is a translated paragraph inside a bubble.', vertical=True)
+        self.assertTrue(item.fontformat.vertical)
+        self.assertIsInstance(item.layout, VerticalTextDocumentLayout)
+        editor = TransTextEdit(0, None)
+        self.addCleanup(editor.deleteLater)
+        editor.setPlainText(item.toPlainText())
+
+        def layout(target: TextBlkItem) -> bool:
+            if target.fontformat.vertical:
+                target.setVertical(False)
+            fit_text_in_shape(target, auto_size=True, use_bubble_frame=True)
+            return True
+
+        command = AutoLayoutCommand([item], [editor], layout)
+        self.assertFalse(item.fontformat.vertical)
+        self.assertFalse(item.blk.vertical)
+        self.assertIsInstance(item.layout, HorizontalTextDocumentLayout)
+
+        command.redo()  # initial redo is a no-op
+        command.undo()
+        self.assertTrue(item.fontformat.vertical)
+        self.assertTrue(item.blk.vertical)
+        self.assertIsInstance(item.layout, VerticalTextDocumentLayout)
+
+        command.redo()
+        self.assertFalse(item.fontformat.vertical)
+        self.assertFalse(item.blk.vertical)
+        self.assertIsInstance(item.layout, HorizontalTextDocumentLayout)
+
 
 if __name__ == '__main__':
     unittest.main()

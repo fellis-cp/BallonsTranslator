@@ -336,6 +336,9 @@ class MoveBlkItemsCommand(QUndoCommand):
             )
             self.old_pos_lst.append(before)
             self.new_pos_lst.append(after)
+            if before != after and item.blk.origin_point is None:
+                rect = item.absBoundingRect()
+                item.blk.ensure_origin_point([before.x(), before.y(), rect[2], rect[3]])
             item._old_pos = item.pos()
         if self.old_pos_lst == self.new_pos_lst:
             self.setObsolete(True)
@@ -474,6 +477,43 @@ class ReshapeItemCommand(QUndoCommand):
         return True
 
 
+class SetOriginPointCommand(QUndoCommand):
+    """Commit a manually placed origin circle position for one text block.
+
+    ``old_origin`` is ``None`` when the block had no explicit origin before
+    the drag (the arrow was pointing to the auto-detected location).
+    ``new_origin`` is ``None`` when the user resets to auto-detect.
+
+    >>> callable(SetOriginPointCommand.undo)
+    True
+    """
+
+    def __init__(
+        self,
+        item: 'TextBlkItem',
+        old_origin: Optional[List[float]],
+        new_origin: Optional[List[float]],
+    ) -> None:
+        super().__init__()
+        self.item = item
+        self.old_origin = list(old_origin) if old_origin is not None else None
+        self.new_origin = list(new_origin) if new_origin is not None else None
+        if self.old_origin == self.new_origin:
+            self.setObsolete(True)
+
+    def _apply(self, origin: Optional[List[float]]) -> None:
+        self.item.blk.origin_point = (
+            list(origin) if origin is not None else None
+        )
+        self.item._sync_origin_pointer()
+
+    def redo(self) -> None:
+        self._apply(self.new_origin)
+
+    def undo(self) -> None:
+        self._apply(self.old_origin)
+
+
 class RotateItemCommand(QUndoCommand):
     """Commit a shared angle and restore each block's starting angle on undo."""
 
@@ -502,8 +542,8 @@ class AutoLayoutCommand(QUndoCommand):
                  layout: Callable[[TextBlkItem], Optional[bool]]) -> None:
         super().__init__()
         self.items, self.editors = tuple(items), tuple(editors)
-        self.before = [(item.absBoundingRect(qrect=True), item.fontformat.font_size) for item in items]
-        self.after: list[tuple[QRectF, float]] = []
+        self.before = [(item.absBoundingRect(qrect=True), item.fontformat.font_size, item.fontformat.vertical) for item in items]
+        self.after: list[tuple[QRectF, float, bool]] = []
         self.changed: list[tuple[bool, bool]] = []
         for item, editor in zip(self.items, self.editors):
             old_steps = (item.document().availableUndoSteps(), editor.document().availableUndoSteps())
@@ -521,11 +561,11 @@ class AutoLayoutCommand(QUndoCommand):
                 item.updateUndoSteps()
                 editor.updateUndoSteps()
             self.changed.append((item.old_undo_steps != old_steps[0], editor.old_undo_steps != old_steps[1]))
-            self.after.append((item.absBoundingRect(qrect=True), item.fontformat.font_size))
+            self.after.append((item.absBoundingRect(qrect=True), item.fontformat.font_size, item.fontformat.vertical))
         self.initial_redo = True
 
-    def _restore(self, states: Sequence[tuple[QRectF, float]], redo: bool) -> None:
-        for item, editor, (rect, size), changes in zip(self.items, self.editors, states, self.changed):
+    def _restore(self, states: Sequence[tuple[QRectF, float, bool]], redo: bool) -> None:
+        for item, editor, (rect, size, vertical), changes in zip(self.items, self.editors, states, self.changed):
             replaying = item.in_redo_undo, editor.in_redo_undo
             item.in_redo_undo = editor.in_redo_undo = True
             try:
@@ -536,6 +576,8 @@ class AutoLayoutCommand(QUndoCommand):
                             target.document().redo()
                         else:
                             target.document().undo()
+                if item.fontformat.vertical != vertical:
+                    item.setVertical(vertical, update_letter_spacing=False)
                 item.setRect(rect)
             finally:
                 item.in_redo_undo, editor.in_redo_undo = replaying

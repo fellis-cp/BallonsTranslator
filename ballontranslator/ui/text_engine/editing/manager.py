@@ -832,11 +832,12 @@ class SceneTextManager(QObject):
     def onAutoLayoutTextblks(self) -> None:
         self.formatpanel.resolve_text_transform_edits_for_history_change()
         selected_blks = self.canvas.selected_text_items()
-        selected_blks = [blk for blk in selected_blks if not blk.fontformat.vertical
-                         or blk.blk.det_model == 'koharu' or blk.blk.bubble_layout]
         if len(selected_blks) > 0:
             editors = [self.pairwidget_list[item.idx].e_trans for item in selected_blks]
-            self.canvas.push_undo_command(AutoLayoutCommand(selected_blks, editors, self.layout_textblk))
+            self.canvas.push_undo_command(
+                AutoLayoutCommand(selected_blks, editors, self._auto_layout_textblk)
+            )
+            self._update_selection_panels(selected_blks)
 
     def onResetAngle(self) -> None:
         self.formatpanel.resolve_text_transform_edits_for_history_change()
@@ -880,11 +881,18 @@ class SceneTextManager(QObject):
             self._update_selection_panels([item])
         session.activate_last_projective(item)
 
-    def layout_textblk(self, blkitem: TextBlkItem, text: Optional[str] = None, mask: Optional[np.ndarray] = None, bounding_rect: Optional[List] = None, region_rect: Optional[List] = None, *, use_bubble_frame: bool = False) -> Optional[bool]:
+    def _auto_layout_textblk(self, blkitem: TextBlkItem) -> Optional[bool]:
+        """Lay out a text block horizontally like a paragraph."""
+        return self.layout_textblk(blkitem, force_horizontal=True)
+
+    def layout_textblk(self, blkitem: TextBlkItem, text: Optional[str] = None, mask: Optional[np.ndarray] = None, bounding_rect: Optional[List] = None, region_rect: Optional[List] = None, *, use_bubble_frame: bool = False, force_horizontal: bool = False) -> Optional[bool]:
         
         '''
         Koharu and explicit constraints use measured flow; other blocks retain legacy layout.
         '''
+
+        if force_horizontal and blkitem.fontformat.vertical:
+            blkitem.setVertical(False)
 
         if blkitem.blk.det_model == 'koharu' or blkitem.blk.bubble_layout:
             if text is not None and text != blkitem.toPlainText():
@@ -1311,6 +1319,7 @@ class SceneTextManager(QObject):
             if blk_item.idx != ii:
                 blk_item.idx = ii
                 blk_item.refresh_order_badge()
+                self.canvas.refresh_origin_pointer_color(blk_item)
                 blk_item.update()
             self.pairwidget_list[ii].updateIndex(ii)
         cl = self.textEditList.checked_list

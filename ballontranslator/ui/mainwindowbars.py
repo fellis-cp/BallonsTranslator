@@ -428,12 +428,19 @@ class TitleBar(Widget):
         self.path_reorder_trigger = self.path_reorder_action.triggered
         fontExclusionAction = QAction(self.tr('Font Exclusion'), self)
         self.font_exclusion_trigger = fontExclusionAction.triggered
+        autoAlignAction = QAction(self.tr('Auto-Align TextBoxes'), self)
+        self.auto_align_trigger = autoAlignAction.triggered
+        self.origin_pointer_action = QAction(self.tr('Show Origin Pointers'), self)
+        self.origin_pointer_action.setCheckable(True)
+        self.origin_pointer_trigger = self.origin_pointer_action.toggled
         
         toolsMenu = QMenu(self.toolsToolBtn)
         toolsMenu.addAction(mergeToolAction)
         toolsMenu.addAction(psBridgeAction)
         toolsMenu.addAction(self.path_reorder_action)
         toolsMenu.addSeparator()
+        toolsMenu.addAction(autoAlignAction)
+        toolsMenu.addAction(self.origin_pointer_action)
         toolsMenu.addAction(batchTranslateUntranslatedAction)
         toolsMenu.addAction(fontExclusionAction)
         self.toolsToolBtn.setMenu(toolsMenu)

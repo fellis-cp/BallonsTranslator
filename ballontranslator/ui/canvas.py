@@ -1,5 +1,5 @@
 import numpy as np
-from typing import Callable, List, Optional, Union
+from typing import Callable, List, Optional, Sequence, Union
 from uuid import uuid4
 import os
 
@@ -27,8 +27,9 @@ from .text_engine.effects.alpha_mask_edit_session import TextAlphaMaskEditSessio
 from .custom_widget import ScrollBar, FadeLabel
 from .image_edit import ImageEditMode, DrawingLayer, StrokeImgItem, PenShape, shape_fill_image, shape_fill_path
 from .page_search_widget import PageSearchWidget
-from .text_engine.editing.commands import MoveByKeyCommand
+from .text_engine.editing.commands import MoveByKeyCommand, SetOriginPointCommand
 from .text_engine.editing.move_session import TextItemMoveSession
+from .text_engine.origin_pointer import origin_pointer_color_for_index
 from ballontranslator.utils import shared
 from ballontranslator.utils.config import pcfg
 from ballontranslator.utils.proj_imgtrans import ProjImgTrans
@@ -218,6 +219,10 @@ class Canvas(QGraphicsScene):
         self.scale_factor = 1.
         self.textblock_mode = False
         self.order_badges_visible = True
+        self.origin_pointers_visible = False
+        self.origin_pointer_color = [30, 147, 229]
+        self.origin_pointer_auto_color = False
+        self.origin_pointer_width = 2.2
         self.creating_textblock = False
         self._text_creation_cursor_active = False
         self.create_block_origin: QPointF = None
@@ -531,6 +536,28 @@ class Canvas(QGraphicsScene):
         control = self.active_text_transform_control()
         return None if control is None else control.item
 
+    def update_scene_rect(self) -> None:
+        """Set sceneRect to baseLayer bounds, expanded to include outside text items."""
+        base_rect = self.baseLayer.mapRectToScene(self.baseLayer.rect())
+        if base_rect.isEmpty():
+            return
+        rect = QRectF(base_rect)
+        margin = 40.0 * max(1.0, self.scale_factor)
+        has_outside = False
+        for item in self.textLayer.childItems():
+            if not isinstance(item, TextBlkItem):
+                continue
+            item_rect = item.sceneBoundingRect()
+            if item_rect.isEmpty():
+                continue
+            if not base_rect.contains(item_rect):
+                rect = rect.united(item_rect)
+                has_outside = True
+        if has_outside:
+            rect = rect.adjusted(-margin, -margin, margin, margin)
+        if rect != self.sceneRect():
+            self.setSceneRect(rect)
+
     def _set_scene_scale(
         self,
         scale: float,
@@ -538,7 +565,7 @@ class Canvas(QGraphicsScene):
     ) -> None:
         self.scale_factor = scale
         self.baseLayer.setScale(scale)
-        self.setSceneRect(0, 0, self.baseLayer.sceneBoundingRect().width(), self.baseLayer.sceneBoundingRect().height())
+        self.update_scene_rect()
         if refresh_control:
             self.refresh_text_shape_control()
 
@@ -705,12 +732,7 @@ class Canvas(QGraphicsScene):
             self.adjustScrollBar(self.gv.horizontalScrollBar(), factor)
             self.adjustScrollBar(self.gv.verticalScrollBar(), factor)
             self.scalefactor_changed.emit()
-        self.setSceneRect(
-            0,
-            0,
-            self.baseLayer.sceneBoundingRect().width(),
-            self.baseLayer.sceneBoundingRect().height(),
-        )
+        self.update_scene_rect()
         self.refresh_text_shape_control()
 
     def onViewResized(self) -> None:
@@ -1006,12 +1028,79 @@ class Canvas(QGraphicsScene):
             if isinstance(item, TextBlkItem):
                 item.set_order_badge_visible(visible)
 
+    def set_origin_pointers_visible(self, visible: bool) -> None:
+        """Show or hide origin pointer callouts on all text items."""
+        visible = bool(visible)
+        if self.origin_pointers_visible == visible:
+            return
+        self.origin_pointers_visible = visible
+        for item in self.textLayer.childItems():
+            if isinstance(item, TextBlkItem):
+                item.set_origin_pointer_visible(visible)
+
+    def _apply_origin_pointer_color(self, item: TextBlkItem) -> None:
+        """Apply the configured manual or per-index auto color to *item*."""
+        color = (
+            origin_pointer_color_for_index(item.idx)
+            if self.origin_pointer_auto_color
+            else self.origin_pointer_color
+        )
+        item.set_origin_pointer_color(color)
+
+    def refresh_origin_pointer_color(self, item: TextBlkItem) -> None:
+        """Refresh *item*'s origin pointer color when auto-color is active."""
+        if self.origin_pointer_auto_color:
+            item.set_origin_pointer_color(origin_pointer_color_for_index(item.idx))
+
+    def set_origin_pointer_auto_color(self, enabled: bool) -> None:
+        """Enable or disable unique per-pointer colors on all text items."""
+        enabled = bool(enabled)
+        if self.origin_pointer_auto_color == enabled:
+            return
+        self.origin_pointer_auto_color = enabled
+        for item in self.textLayer.childItems():
+            if isinstance(item, TextBlkItem):
+                self._apply_origin_pointer_color(item)
+
+    def set_origin_pointer_color(self, rgb: Sequence[int]) -> None:
+        """Set the RGB color for all origin pointer callouts."""
+        if len(rgb) < 3:
+            return
+        self.origin_pointer_color = [int(rgb[0]), int(rgb[1]), int(rgb[2])]
+        if self.origin_pointer_auto_color:
+            return
+        for item in self.textLayer.childItems():
+            if isinstance(item, TextBlkItem):
+                item.set_origin_pointer_color(self.origin_pointer_color)
+
+    def set_origin_pointer_width(self, width: float) -> None:
+        """Set the stroke thickness for all origin pointer callouts."""
+        self.origin_pointer_width = max(0.5, min(12.0, float(width)))
+        for item in self.textLayer.childItems():
+            if isinstance(item, TextBlkItem):
+                item.set_origin_pointer_width(self.origin_pointer_width)
+
+    def _on_origin_point_changed(self, old_origin, new_origin) -> None:
+        """Push an undoable command when the user drags or resets an origin circle."""
+        item = self.sender()
+        if not isinstance(item, TextBlkItem):
+            return
+        cmd = SetOriginPointCommand(item, old_origin, new_origin)
+        if not cmd.isObsolete():
+            self.push_text_command(cmd)
+
     def attach_text_item(self, item: TextBlkItem) -> None:
         """Attach a text item and its badge to their canvas-owned layers."""
         item.setParentItem(self.textLayer)
         item.effect_renderer.project_assets_changed()
         item.set_order_badge_layer(self.orderBadgeLayer)
         item.set_order_badge_visible(self.order_badges_visible)
+        item.set_origin_pointer_layer(self.textLayer)
+        self._apply_origin_pointer_color(item)
+        item.set_origin_pointer_width(self.origin_pointer_width)
+        item.set_origin_pointer_visible(self.origin_pointers_visible)
+        item.origin_point_changed.connect(self._on_origin_point_changed)
+        self.update_scene_rect()
 
     def start_path_reorder(self) -> bool:
         """Start one path gesture that defines a new page reading order."""
@@ -1613,8 +1702,7 @@ class Canvas(QGraphicsScene):
 
             im_rect = pixmap.rect()
             self.baseLayer.setRect(QRectF(im_rect))
-            if im_rect != self.sceneRect():
-                self.setSceneRect(0, 0, im_rect.width(), im_rect.height())
+            self.update_scene_rect()
             self.scaleImage(1)
 
         self.setDrawingLayer()
@@ -1825,8 +1913,9 @@ class Canvas(QGraphicsScene):
                 self.txtblkShapeControl.setBlkItem(None)
             if item is self.alpha_mask_edit_session.target:
                 self.alpha_mask_edit_session.deactivate()
-            # Rejoin the badge to its owner before both leave the scene.
+            # Rejoin the badge and origin pointer to their owner before both leave the scene.
             item.set_order_badge_layer(None)
+            item.set_origin_pointer_layer(None)
         if isinstance(item, StrokeImgItem):
             # A stroke paints into its QImage until mouse release. Cleanup can
             # also happen first through activation, hiding, or a page change.
@@ -1835,6 +1924,8 @@ class Canvas(QGraphicsScene):
                 self.drawingLayer.removeQImage(self.erase_img_key)
         if item.scene() is self:
             super().removeItem(item)
+        if isinstance(item, TextBlkItem):
+            self.update_scene_rect()
         if isinstance(item, StrokeImgItem):
             item.setParentItem(None)
             self.stroke_img_item = None
@@ -1873,6 +1964,7 @@ class Canvas(QGraphicsScene):
         )
 
     def on_textstack_changed(self) -> None:
+        self.update_scene_rect()
         self._update_history_save_state()
         self.textstack_changed.emit()
 
