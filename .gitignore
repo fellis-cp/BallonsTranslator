@@ -72,3 +72,4 @@ Ultralytics/settings.json
 data/dictionaries/
 
 READER/favorites.json
+downloaded_files/driver_fixing.lock
