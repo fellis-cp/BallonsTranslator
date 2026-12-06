@@ -668,6 +668,29 @@ class JsonRepairWorker(threading.Thread):
         return None
 
 
+def _click_visible_modal_buttons(page: Any, selector: str, delay: float = 0.25) -> bool:
+    """Click visible modal/dialog buttons matching *selector*, isolating per-button errors."""
+    dismissed = False
+    try:
+        buttons = page.query_selector_all(selector) or []
+    except Exception:
+        return False
+    for btn in buttons:
+        try:
+            if not btn.is_visible():
+                continue
+            try:
+                btn.click(timeout=1500)
+            except TypeError:
+                btn.click()
+            dismissed = True
+            if delay > 0:
+                time.sleep(delay)
+        except Exception:
+            continue
+    return dismissed
+
+
 def _unwrap_param(val: Any, default: Any = "") -> Any:
     """Extract scalar value from a config param that may be a dict ``{'value': ...}``."""
     if isinstance(val, dict):
@@ -935,17 +958,85 @@ class BaseBrowserWorker(threading.Thread):
                 pass
             time.sleep(0.2)
 
+    def _focus_input(self, page: Any, input_sel: str) -> Any:
+        """Query and click *input_sel* so keyboard input and Enter target the prompt box."""
+        box = page.query_selector(input_sel)
+        if box is not None:
+            try:
+                box.click(timeout=3000)
+            except TypeError:
+                box.click()
+        else:
+            try:
+                page.click(input_sel, timeout=3000)
+            except TypeError:
+                page.click(input_sel)
+        return box
+
+    def _click_send_button(self, page: Any) -> bool:
+        """Click the first visible, enabled send button matching ``SEND_SEL``."""
+        if not self.SEND_SEL:
+            return False
+        send_btns = page.query_selector_all(self.SEND_SEL)
+        for btn in reversed(list(send_btns or [])):
+            if btn.is_visible() and btn.is_enabled():
+                try:
+                    btn.click(timeout=3000)
+                except TypeError:
+                    btn.click()
+                return True
+        return False
+
+    def _dismiss_and_resubmit_if_pending(self, page: Any, input_sel: str, token: str) -> bool:
+        """Dismiss any blocking modal and re-submit if *token* is still sitting in *input_sel*."""
+        dismiss_fn = getattr(self, "_dismiss_modals", None)
+        if not callable(dismiss_fn) or not dismiss_fn(page):
+            return False
+        try:
+            if self._is_generating(page):
+                return True
+            box = page.query_selector(input_sel)
+            if box is None:
+                return True
+            pending_text = ""
+            try:
+                pending_text = box.inner_text() or ""
+            except Exception:
+                try:
+                    pending_text = box.input_value() or ""
+                except Exception:
+                    pending_text = ""
+            if token and token in pending_text:
+                self._focus_input(page, input_sel)
+                time.sleep(0.15)
+                if self.SEND_WITH_ENTER:
+                    page.keyboard.press("Enter")
+                    time.sleep(0.4)
+                try:
+                    self._click_send_button(page)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return True
+
     def _send_text_to_chat(self, page: Any, input_sel: str, text: str, stop_event: Optional[threading.Event] = None) -> bool:
         if (stop_event and stop_event.is_set()) or self.cancel_requested:
             return False
         dismiss_fn = getattr(self, "_dismiss_modals", None)
         if callable(dismiss_fn):
             dismiss_fn(page)
-        box = page.query_selector(input_sel)
-        if box is not None:
-            box.click()
-        else:
-            page.click(input_sel)
+        try:
+            box = self._focus_input(page, input_sel)
+        except Exception:
+            # A modal may have appeared between _dismiss_modals() and click()
+            if callable(dismiss_fn) and dismiss_fn(page):
+                box = self._focus_input(page, input_sel)
+            else:
+                raise
+        # Re-focus the input if clicking it triggered a modal
+        if callable(dismiss_fn) and dismiss_fn(page):
+            box = self._focus_input(page, input_sel)
         time.sleep(0.15)
         if (stop_event and stop_event.is_set()) or self.cancel_requested:
             return False
@@ -965,19 +1056,28 @@ class BaseBrowserWorker(threading.Thread):
         time.sleep(0.25)
         if (stop_event and stop_event.is_set()) or self.cancel_requested:
             return False
+        # A modal (e.g. Gemini's guest login prompt) may appear while typing and steal focus
+        if callable(dismiss_fn) and dismiss_fn(page):
+            self._focus_input(page, input_sel)
+            time.sleep(0.15)
         if self.SEND_WITH_ENTER:
             page.keyboard.press("Enter")
             time.sleep(0.4)
         # Click send/run as fallback if text remains unsubmitted
         if self.SEND_SEL:
             try:
-                send_btns = page.query_selector_all(self.SEND_SEL)
-                for btn in reversed(list(send_btns or [])):
-                    if btn.is_visible() and btn.is_enabled():
-                        btn.click()
-                        break
+                self._click_send_button(page)
             except Exception:
-                pass
+                if callable(dismiss_fn) and dismiss_fn(page):
+                    try:
+                        self._focus_input(page, input_sel)
+                        time.sleep(0.15)
+                        if self.SEND_WITH_ENTER:
+                            page.keyboard.press("Enter")
+                            time.sleep(0.4)
+                        self._click_send_button(page)
+                    except Exception:
+                        pass
         return True
 
     def _safe_goto(self, page: Any, url: str, wait_extra: bool = False):
@@ -1195,9 +1295,14 @@ class BaseBrowserWorker(threading.Thread):
             self.running = False
 
     def _do_translate(self, page: Any, task: TranslationTask) -> Optional[List[str]]:
-        if task.mode == "Sequential":
-            return self._do_translate_sequential(page, task)
-        return self._do_translate_batch(page, task)
+        try:
+            if task.mode == "Sequential":
+                return self._do_translate_sequential(page, task)
+            return self._do_translate_batch(page, task)
+        finally:
+            dismiss_fn = getattr(self, "_dismiss_modals", None)
+            if callable(dismiss_fn):
+                dismiss_fn(page)
 
     def _do_translate_batch(self, page: Any, task: TranslationTask) -> Optional[List[str]]:
         if (task.stop_event and task.stop_event.is_set()) or self.cancel_requested:
@@ -1235,6 +1340,7 @@ class BaseBrowserWorker(threading.Thread):
             start_wait = time.time()
             last_length = 0
             last_growth_time = time.time()
+            last_modal_check = time.time()
             max_poll_time = max(task.timeout, _calculate_timeout(task.src_list, base_timeout=task.timeout))
             stable_threshold_s = 1.5
             no_growth_timeout = 30.0
@@ -1249,13 +1355,17 @@ class BaseBrowserWorker(threading.Thread):
                 time.sleep(0.3)
 
                 candidate_texts = self._extract_all_candidate_texts(page)
-                if not candidate_texts:
-                    continue
-
-                cands_to_check = _filter_and_rank_candidates(
-                    candidate_texts, initial_strings, batch_token, _BTCH_TOKEN_RE
+                cands_to_check = (
+                    _filter_and_rank_candidates(
+                        candidate_texts, initial_strings, batch_token, _BTCH_TOKEN_RE
+                    )
+                    if candidate_texts
+                    else []
                 )
                 if not cands_to_check:
+                    if (time.time() - last_modal_check) >= 1.5:
+                        last_modal_check = time.time()
+                        self._dismiss_and_resubmit_if_pending(page, input_sel, batch_token)
                     continue
 
                 current_text = cands_to_check[0]
@@ -1425,6 +1535,7 @@ class BaseBrowserWorker(threading.Thread):
                 start_wait = time.time()
                 last_length = 0
                 last_growth_time = time.time()
+                last_modal_check = time.time()
                 item_timeout = min(45, task.timeout)
                 item_trans = None
 
@@ -1435,13 +1546,17 @@ class BaseBrowserWorker(threading.Thread):
                     time.sleep(0.3)
 
                     candidate_texts = self._extract_all_candidate_texts(page)
-                    if not candidate_texts:
-                        continue
-
-                    cands_to_check = _filter_and_rank_candidates(
-                        candidate_texts, initial_strings, item_token, _ID_TOKEN_RE
+                    cands_to_check = (
+                        _filter_and_rank_candidates(
+                            candidate_texts, initial_strings, item_token, _ID_TOKEN_RE
+                        )
+                        if candidate_texts
+                        else []
                     )
                     if not cands_to_check:
+                        if (time.time() - last_modal_check) >= 1.5:
+                            last_modal_check = time.time()
+                            self._dismiss_and_resubmit_if_pending(page, input_sel, item_token)
                         continue
 
                     current_text = cands_to_check[0]
@@ -1535,40 +1650,43 @@ class GeminiBrowserWorker(BaseBrowserWorker):
     LOG_PREFIX = "Instance"
 
     _MODAL_SEL = ", ".join([
-        "button:has-text('Reset')",
-        "button:has-text('Clear')",
-        "button:has-text('Clear chat')",
-        "button:has-text('Hapus')",
-        "button:has-text('Hapus chat')",
-        "button:has-text('Confirm')",
-        "button:has-text('Create new chat')",
-        "button:has-text('Buat chat baru')",
-        "button:has-text('Continue')",
-        "button:has-text('Lanjutkan')",
+        "button:has-text('Not now')",
+        "[role='button']:has-text('Not now')",
+        "button:has-text('Lain kali')",
+        "[role='button']:has-text('Lain kali')",
+        "button:has-text('Nanti saja')",
+        "[role='button']:has-text('Nanti saja')",
+        "button:has-text('Tidak sekarang')",
+        "[role='button']:has-text('Tidak sekarang')",
         "button:has-text('Got it')",
         "button:has-text('Mengerti')",
-        "button:has-text('Not now')",
-        "button:has-text('Lain kali')",
-        "button:has-text('Nanti saja')",
         "button:has-text('Agree and continue')",
-        "button:has-text('Accept')",
         "button[aria-label*='Dismiss']",
         "button[aria-label*='Close dialog']",
         "button[aria-label*='Tutup dialog']",
-        "mat-dialog-container button:has-text('Clear')",
-        "mat-dialog-container button:has-text('Reset')",
         "[data-test-id='confirm-button']",
+        *[
+            f"{container} button:has-text('{label}')"
+            for container in ("mat-dialog-container", "[role='dialog']")
+            for label in (
+                "Reset",
+                "Clear",
+                "Clear chat",
+                "Hapus",
+                "Hapus chat",
+                "Confirm",
+                "Create new chat",
+                "Buat chat baru",
+                "Continue",
+                "Lanjutkan",
+                "Accept",
+            )
+        ],
     ])
 
-    def _dismiss_modals(self, page: Any) -> None:
+    def _dismiss_modals(self, page: Any) -> bool:
         """Dismiss standard Gemini dialogs, welcome popups, and 'Clear current chat' confirmations."""
-        try:
-            for btn in (page.query_selector_all(self._MODAL_SEL) or []):
-                if btn.is_visible():
-                    btn.click()
-                    time.sleep(0.25)
-        except Exception:
-            pass
+        return _click_visible_modal_buttons(page, self._MODAL_SEL, delay=0.25)
 
     def _safe_goto(self, page: Any, url: str, wait_extra: bool = False):
         super()._safe_goto(page, url, wait_extra=wait_extra)
@@ -1755,15 +1873,9 @@ class AIStudioBrowserWorker(GeminiBrowserWorker):
         "button[aria-label*='Close dialog']",
     ])
 
-    def _dismiss_onboarding_modals(self, page: Any) -> None:
+    def _dismiss_onboarding_modals(self, page: Any) -> bool:
         """Dismiss standard Google AI Studio onboarding/welcome/TOS dialogs."""
-        try:
-            for btn in (page.query_selector_all(self._ONBOARDING_MODAL_SEL) or []):
-                if btn.is_visible():
-                    btn.click()
-                    time.sleep(0.2)
-        except Exception:
-            pass
+        return _click_visible_modal_buttons(page, self._ONBOARDING_MODAL_SEL, delay=0.2)
 
     def _page_has_challenge(self, page: Any) -> bool:
         try:

@@ -345,5 +345,219 @@ class TestPlaywrightSequential(unittest.TestCase):
         self.assertEqual(len(page.prompts), 2)
         self.assertEqual(res, ["Fixed"])
 
+    def test_dismiss_modals_isolates_click_failures_and_clicks_not_now(self):
+        class FailingBtn:
+            def is_visible(self):
+                return True
+
+            def click(self, timeout=None):
+                raise TimeoutError("intercepted by backdrop")
+
+        class NotNowBtn:
+            def __init__(self):
+                self.clicks = 0
+                self.timeouts = []
+
+            def is_visible(self):
+                return True
+
+            def click(self, timeout=None):
+                self.clicks += 1
+                self.timeouts.append(timeout)
+
+        class MockPage:
+            def __init__(self, buttons):
+                self.buttons = buttons
+                self.last_selector = ""
+
+            def query_selector_all(self, sel):
+                self.last_selector = sel
+                return self.buttons
+
+        not_now_btn = NotNowBtn()
+        page = MockPage([FailingBtn(), not_now_btn])
+        worker = GeminiBrowserWorker("/tmp/profile", 1)
+
+        self.assertTrue(worker._dismiss_modals(page))
+        self.assertEqual(not_now_btn.clicks, 1)
+        self.assertEqual(not_now_btn.timeouts, [1500])
+        self.assertIn("[role='button']:has-text('Not now')", page.last_selector)
+        self.assertIn("mat-dialog-container button:has-text('Clear')", page.last_selector)
+        self.assertNotIn(", button:has-text('Clear'),", page.last_selector)
+
+    def test_do_translate_dismisses_post_response_modals(self):
+        worker = GeminiBrowserWorker("/tmp/profile", 1)
+        dismiss_calls = []
+        worker._do_translate_batch = lambda _page, _task: ["Translated"]
+        worker._dismiss_modals = lambda page: dismiss_calls.append(page) or True
+
+        sentinel_page = object()
+        task = TranslationTask(["Input"], "Indonesian", "", "English", timeout=5)
+        res = worker._do_translate(sentinel_page, task)
+        self.assertEqual(res, ["Translated"])
+        self.assertEqual(dismiss_calls, [sentinel_page])
+
+    def test_send_text_to_chat_recovers_when_click_triggers_modal(self):
+        class MockBox:
+            def __init__(self):
+                self.clicks = 0
+
+            def click(self, timeout=None):
+                self.clicks += 1
+
+            def evaluate(self, _script):
+                return True
+
+            def fill(self, _text):
+                pass
+
+        class MockKeyboard:
+            def press(self, _key):
+                pass
+
+            def insert_text(self, _text):
+                pass
+
+        class MockPage:
+            def __init__(self, box):
+                self.box = box
+                self.keyboard = MockKeyboard()
+
+            def query_selector(self, _sel):
+                return self.box
+
+            def query_selector_all(self, _sel):
+                return []
+
+        box = MockBox()
+        page = MockPage(box)
+        worker = GeminiBrowserWorker("/tmp/profile", 1)
+        # First call (before click): False; second call (after click triggered modal): True
+        modal_states = iter([False, True])
+        worker._dismiss_modals = lambda _page: next(modal_states, False)
+
+        ok = worker._send_text_to_chat(page, "textarea", "hello")
+        self.assertTrue(ok)
+        self.assertEqual(box.clicks, 2)
+
+    def test_send_text_to_chat_dismisses_modal_appeared_during_typing_and_send(self):
+        class MockBox:
+            def __init__(self):
+                self.clicks = 0
+
+            def click(self, timeout=None):
+                self.clicks += 1
+
+            def evaluate(self, _script):
+                return False
+
+        class MockSendBtn:
+            def __init__(self):
+                self.clicks = 0
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def click(self, timeout=None):
+                self.clicks += 1
+                if self.clicks == 1:
+                    raise TimeoutError("intercepted by login modal")
+
+        class MockKeyboard:
+            def __init__(self):
+                self.events = []
+
+            def press(self, key):
+                self.events.append(("press", key))
+
+            def insert_text(self, text):
+                self.events.append(("insert", text))
+
+        class MockPage:
+            def __init__(self, box, send_btn):
+                self.box = box
+                self.send_btn = send_btn
+                self.keyboard = MockKeyboard()
+
+            def query_selector(self, _sel):
+                return self.box
+
+            def query_selector_all(self, _sel):
+                return [self.send_btn]
+
+        box = MockBox()
+        send_btn = MockSendBtn()
+        page = MockPage(box, send_btn)
+        worker = GeminiBrowserWorker("/tmp/profile", 1)
+        # 1: before click -> False; 2: after click -> False; 3: after typing -> True; 4: after send blocked -> True
+        modal_states = iter([False, False, True, True])
+        worker._dismiss_modals = lambda _page: next(modal_states, False)
+
+        ok = worker._send_text_to_chat(page, "div[contenteditable='true']", "hello")
+        self.assertTrue(ok)
+        self.assertEqual(box.clicks, 3)
+        self.assertEqual(send_btn.clicks, 2)
+        self.assertEqual(page.keyboard.events.count(("press", "Enter")), 2)
+
+    def test_dismiss_and_resubmit_if_pending_submits_unsubmitted_prompt(self):
+        class MockBox:
+            def __init__(self, text):
+                self.text = text
+                self.clicks = 0
+
+            def click(self, timeout=None):
+                self.clicks += 1
+
+            def inner_text(self):
+                return self.text
+
+        class MockSendBtn:
+            def __init__(self):
+                self.clicks = 0
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def click(self, timeout=None):
+                self.clicks += 1
+
+        class MockKeyboard:
+            def __init__(self):
+                self.pressed = []
+
+            def press(self, key):
+                self.pressed.append(key)
+
+        class MockPage:
+            def __init__(self, box, send_btn):
+                self.box = box
+                self.send_btn = send_btn
+                self.keyboard = MockKeyboard()
+
+            def query_selector(self, _sel):
+                return self.box
+
+            def query_selector_all(self, _sel):
+                return [self.send_btn]
+
+        box = MockBox("IDENTIFIER: BTCH_abc123\nINPUT: ...")
+        send_btn = MockSendBtn()
+        page = MockPage(box, send_btn)
+        worker = GeminiBrowserWorker("/tmp/profile", 1)
+        worker._dismiss_modals = lambda _page: True
+        worker._is_generating = lambda _page: False
+
+        resubmitted = worker._dismiss_and_resubmit_if_pending(page, "div[contenteditable='true']", "BTCH_abc123")
+        self.assertTrue(resubmitted)
+        self.assertEqual(box.clicks, 1)
+        self.assertEqual(page.keyboard.pressed, ["Enter"])
+        self.assertEqual(send_btn.clicks, 1)
+
 if __name__ == '__main__':
     unittest.main()
