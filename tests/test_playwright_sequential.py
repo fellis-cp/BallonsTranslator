@@ -281,5 +281,69 @@ class TestPlaywrightSequential(unittest.TestCase):
         res = worker._do_translate_batch(page, task)
         self.assertEqual(res, ["Part One"])
 
+    def test_extract_all_candidate_texts_uses_page_evaluate_when_available(self):
+        class FastPage:
+            def __init__(self):
+                self.evaluate_calls = 0
+
+            def evaluate(self, _script, arg):
+                self.evaluate_calls += 1
+                self.arg = arg
+                return ['{"translations":[{"id":1,"translation":"Fast"}]}']
+
+            def query_selector_all(self, _sel):
+                raise AssertionError("query_selector_all should not be called when evaluate succeeds")
+
+        page = FastPage()
+        worker = GeminiBrowserWorker("/tmp/profile", 1)
+        texts = worker._extract_all_candidate_texts(page)
+        self.assertEqual(page.evaluate_calls, 1)
+        self.assertEqual(texts, ['{"translations":[{"id":1,"translation":"Fast"}]}'])
+
+    def test_batch_rejects_mismatched_batch_id_and_accepts_repair(self):
+        class MockPage:
+            def __init__(self):
+                self.prompts = []
+                self.token = ""
+
+            def wait_for_selector(self, _sel, timeout=0):
+                return None
+
+            def query_selector_all(self, _sel):
+                class Resp:
+                    def __init__(self, text):
+                        self.text = text
+
+                    def inner_text(self):
+                        return self.text
+
+                if not self.prompts:
+                    return []
+                if len(self.prompts) == 1:
+                    # First response has unparseable JSON but carries the batch_token
+                    return [Resp(f'{self.token} totally broken output without json')]
+                # Second response (after repair prompt) returns valid JSON
+                return [
+                    Resp(f'{self.token} totally broken output without json'),
+                    Resp(f'{{"batch_id":"{self.token}","translations":[{{"id":1,"translation":"Fixed"}}]}}'),
+                ]
+
+        page = MockPage()
+        worker = GeminiBrowserWorker("/tmp/profile", 1)
+
+        def fake_send(_page, _sel, text, stop_event=None):
+            page.prompts.append(text)
+            for line in text.splitlines():
+                if line.startswith("IDENTIFIER: "):
+                    page.token = line.split("IDENTIFIER: ", 1)[1].strip()
+                    break
+            return True
+
+        worker._send_text_to_chat = fake_send
+        task = TranslationTask(["Input"], "Indonesian", "", "English", timeout=5)
+        res = worker._do_translate_batch(page, task)
+        self.assertEqual(len(page.prompts), 2)
+        self.assertEqual(res, ["Fixed"])
+
 if __name__ == '__main__':
     unittest.main()
