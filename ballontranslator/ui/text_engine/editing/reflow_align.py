@@ -177,7 +177,7 @@ def _shrink_font_to_fit(
     changed = False
     for _ in range(20):
         r = item.absBoundingRect(qrect=True)
-        if _ink_fits(item, r):
+        if _ink_fits(item.layout, r):
             break
         if not _shrink_font_step(item, min_px):
             break

@@ -128,6 +128,7 @@ class TextBlock:
     bubble_shape: Optional[BubbleShape] = None
     bubble_layout: bool = False
     origin_point: Optional[List[float]] = None
+    bubble_group: Optional[str] = None
 
     region_mask: np.ndarray = None
     region_inpaint_dict: Dict = None
@@ -337,6 +338,9 @@ class TextBlock:
             if not valid_origin:
                 LOGGER.warning('Ignoring invalid origin_point %r', self.origin_point)
                 self.origin_point = None
+        if not self._valid_bubble_group():
+            LOGGER.warning('Ignoring invalid shared bubble group %r', self.bubble_group)
+            self.bubble_group = None
         if self.xyxy is not None:
             self.xyxy = [int(num) for num in self.xyxy]
         if self.distance is not None:
@@ -606,11 +610,19 @@ class TextBlock:
     def __getitem__(self, idx):
         return self.lines[idx]
 
+    def _valid_bubble_group(self) -> bool:
+        return self.bubble_group is None or (
+            self.bubble_shape is not None and isinstance(self.bubble_group, str)
+            and re.fullmatch('[0-9a-f]{32}', self.bubble_group) is not None
+        )
+
     def to_dict(self, deep_copy=False):
         if self.bubble_shape is not None and not isinstance(self.bubble_shape, BubbleShape):
             raise TypeError('bubble_shape must be a BubbleShape or None')
         if not isinstance(self.bubble_layout, bool) or (self.bubble_layout and self.bubble_shape is None):
             raise ValueError('bubble_layout requires a boolean and an attached shape when enabled')
+        if not self._valid_bubble_group():
+            raise ValueError('bubble_group requires a UUID hex string and an attached shape')
         blk_dict = vars(self)
         if deep_copy:
             blk_dict = copy.deepcopy(blk_dict)
