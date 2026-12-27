@@ -564,11 +564,15 @@ class AutoLayoutCommand(QUndoCommand):
             self.after.append((item.absBoundingRect(qrect=True), item.fontformat.font_size, item.fontformat.vertical))
         self.initial_redo = True
 
+    def has_changes(self) -> bool:
+        return self.before != self.after or any(item or editor for item, editor in self.changed)
+
     def _restore(self, states: Sequence[tuple[QRectF, float, bool]], redo: bool) -> None:
         for item, editor, (rect, size, vertical), changes in zip(self.items, self.editors, states, self.changed):
             replaying = item.in_redo_undo, editor.in_redo_undo
             item.in_redo_undo = editor.in_redo_undo = True
             try:
+                size_changed = item.fontformat.font_size != size
                 item.fontformat.font_size = size
                 for target, changed in zip((item, editor), changes):
                     if changed:
@@ -579,6 +583,10 @@ class AutoLayoutCommand(QUndoCommand):
                 if item.fontformat.vertical != vertical:
                     item.setVertical(vertical, update_letter_spacing=False)
                 item.setRect(rect)
+                if size_changed:
+                    # The format panel writes its active format back when the
+                    # selection changes. Keep it in sync with restored sizes.
+                    item.inline_format_changed.emit()
             finally:
                 item.in_redo_undo, editor.in_redo_undo = replaying
                 item.updateUndoSteps()
